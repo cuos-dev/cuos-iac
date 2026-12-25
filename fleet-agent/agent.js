@@ -66,13 +66,25 @@ function iacApi(app_command, data = {}) {
   });
 }
 
+// The secret is part of the path, and the configured URL can carry one too:
+// only protocol and host may be logged.
+const wsUrl = fleetServerUrl.replace(/\/$/, '') + `/ws/${fleetSecret}`;
+let logUrl;
+try {
+  const { protocol, host } = new URL(wsUrl);
+  logUrl = `${protocol}//${host}`;
+} catch {
+  // Not left to WebSocket: its exception quotes the whole URL.
+  console.error('fleet_server_url is not a valid URL');
+  process.exit(1);
+}
+
 let backoffMs = 5000;
 const MAX_BACKOFF = 180000;
 let ws;
 
 function connect() {
-  const wsUrl = fleetServerUrl.replace(/\/$/, '') + `/ws/${fleetSecret}`;
-  console.log('Connecting to', wsUrl);
+  console.log('Connecting to', logUrl);
   ws = new WebSocket(wsUrl);
   ws.on('open', async () => {
     backoffMs = 5000; // reset
