@@ -1,7 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-set -x
 set -uo pipefail
 
 export SYSTEM_CONFIG_PATH="${SYSTEM_CONFIG_PATH:-"/system.json"}"
@@ -17,7 +16,10 @@ if [ -n "$REPO_DIR_SUBDIR" ]; then
 fi
 
 report() {
-    echo "[cuos-iac] $*" >&2
+    case "$*" in
+        Error:*) echo "$*" >&2 ;;
+        *) echo "==> $*" >&2 ;;
+    esac
 }
 
 stop_docker_compose() {
@@ -28,13 +30,12 @@ stop_docker_compose() {
     fi
     # resolve symlinks to get the absolute path
     compose_file="$(realpath "$compose_file")"
-    echo "Running docker-compose from $compose_file..."
     if ! "$DOCKERCOMPOSE" -f "$compose_file" config >/dev/null 2>&1; then
         report "Error: Invalid docker-compose file: $compose_file"
         return 1
     fi
     # Run docker-compose with the resolved absolute path
-    echo "Starting/Updating Docker Compose services."
+    report "Stopping the services"
     export COMPOSE_PROJECT_NAME="${IAC_COMPOSE_PROJECT_NAME:-"iac"}"
 
     "$DOCKERCOMPOSE" \

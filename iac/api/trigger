@@ -84,8 +84,6 @@ elif [[ "${COMMAND}" == "cuos:version" || \
   cuos_api "${COMMAND}"
 
 elif [[ "${COMMAND}" = "config" ]]; then
-  set -x
-
   SIGNING_KEYS_FILE="${T_SIGNING_KEYS_FILE:-"/volume/signing_keys"}"
   compact="$(echo "${INPUT}" | jq -r '.config // empty')"
   ns="file"

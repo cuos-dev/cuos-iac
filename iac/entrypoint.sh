@@ -3,22 +3,19 @@
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
-set -x
 set -uo pipefail
 
-trap 'echo "Broken pipe detected!"' PIPE
-
-CONFIG_PATH="/system.json"
+CONFIG_PATH="${T_CONFIG_PATH:-"/system.json"}"
 SOCKET_PATH="/var/run/cuos.sock"
-REPO_DIR="/volume/repo"
+REPO_DIR="${T_REPO_DIR:-"/volume/repo"}"
 REPO_DIR_SUBDIR=""
-STATE_FILE="/volume/state.json"
-SIGNING_KEYS_FILE="/volume/signing_keys"
+STATE_FILE="${T_STATE_FILE:-"/volume/state.json"}"
+SIGNING_KEYS_FILE="${T_SIGNING_KEYS_FILE:-"/volume/signing_keys"}"
 
 export SYSTEM_CONFIG_PATH="${SYSTEM_CONFIG_PATH:-"/system.json"}"
 export DOCKER_CONTEXT=default
 
-DOCKERCOMPOSE="${SCRIPT_DIR}/docker-compose-host-paths.sh"
+DOCKERCOMPOSE="${T_DOCKERCOMPOSE:-"${SCRIPT_DIR}/docker-compose-host-paths.sh"}"
 MERGECONFIGS="${SCRIPT_DIR}/merge-configs.sh"
 
 set_error() {
@@ -28,8 +25,53 @@ set_error() {
     '.iac_error = $error | .iac_error_date = (now | todate)'
 }
 
+# What "docker logs cuos-app" shows: one line per step, marked as everywhere in
+# CuOS, and errors as they are. No configuration values: the configuration
+# carries passwords and tokens.
+step() {
+  echo "==> $*" >&2
+}
+
 report() {
-  echo "[cuos-iac] $*" >&2
+  case "$*" in
+    Error:*|Warning:*) echo "$*" >&2 ;;
+    *) step "$*" ;;
+  esac
+}
+
+# A URL without the credentials it may carry.
+redact_urls() {
+  sed -E 's#(://)[^/@[:space:]]+@#\1#g'
+}
+
+# git, its messages without credentials. Only for calls whose output nobody
+# reads: it all goes to the log.
+git_logged() {
+  git "$@" 2>&1 | redact_urls >&2
+  return "${PIPESTATUS[0]}"
+}
+
+# The trace carries the configuration, so it is off unless someone asks for it:
+#   docker exec cuos-app touch /volume/debug-trace
+# From the next cycle on, that cycle's trace is in TRACE_FILE - in memory and
+# only root's, never in the log. Starting over with every cycle keeps it small.
+TRACE_REQUEST="${T_TRACE_REQUEST:-"/volume/debug-trace"}"
+TRACE_FILE="${T_TRACE_FILE:-"/tmp/cuos-iac.trace"}"
+trace_on_request() {
+  set +x
+  if [[ -n "${BASH_XTRACEFD:-}" ]]; then
+    # Closes the file behind it as well.
+    unset BASH_XTRACEFD
+  fi
+  rm -f "${TRACE_FILE}"
+  [[ -e "${TRACE_REQUEST}" ]] || return 0
+
+  local fd
+  (umask 077 && : >"${TRACE_FILE}") || return 0
+  exec {fd}>>"${TRACE_FILE}"
+  step "Tracing this cycle to ${TRACE_FILE}; it contains secrets. Remove ${TRACE_REQUEST} to stop"
+  BASH_XTRACEFD="${fd}"
+  set -x
 }
 
 get_state() {
@@ -60,8 +102,8 @@ init_state() {
 
 do_update_ca_certificates() {
   if [ -d "/etc/ssl/certs" ]; then
-    echo "Updating CA certificates..."
-    update-ca-certificates --fresh
+    step "Updating the CA certificates"
+    update-ca-certificates --fresh >/dev/null
   fi
 }
 
@@ -71,12 +113,12 @@ clone_or_pull_repo() {
 
     local repo_url="$1"
     local repo_branch="${2:-""}"
+    step "Cloning $(redact_urls <<<"$repo_url")${repo_branch:+, branch ${repo_branch}}"
     if [ -n "$repo_branch" ]; then
-      git clone --recurse-submodules --branch "$repo_branch" "$repo_url" "$REPO_DIR" || return 1
+      git_logged clone --quiet --recurse-submodules --branch "$repo_branch" "$repo_url" "$REPO_DIR" || return 1
     else
-      git clone --recurse-submodules "$repo_url" "$REPO_DIR" || return 1
+      git_logged clone --quiet --recurse-submodules "$repo_url" "$REPO_DIR" || return 1
     fi
-    report "Cloned repo from $repo_url"
     return 0
   }
   local repo_url
@@ -101,21 +143,21 @@ clone_or_pull_repo() {
     last_commit="${last_commit:-"$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"}"
 
     if [ -n "$repo_branch" ]; then
-      git -C "$REPO_DIR" checkout "$repo_branch" ||  git_clone "$repo_url" "$repo_branch" || return 1
+      git_logged -C "$REPO_DIR" checkout --quiet "$repo_branch" ||  git_clone "$repo_url" "$repo_branch" || return 1
     fi
-    git -C "$REPO_DIR" pull >/dev/null || git_clone "$repo_url" "$repo_branch" || return 1
-    git -C "$REPO_DIR" submodule sync --recursive || true
-    git -C "$REPO_DIR" submodule update --init --recursive || true
-    git -C "$REPO_DIR" submodule foreach --recursive 'git fetch --all' || true
-    git -C "$REPO_DIR" submodule update --init --recursive || true
+    git_logged -C "$REPO_DIR" pull --quiet || git_clone "$repo_url" "$repo_branch" || return 1
+    git_logged -C "$REPO_DIR" submodule --quiet sync --recursive || true
+    git_logged -C "$REPO_DIR" submodule --quiet update --init --recursive || true
+    git_logged -C "$REPO_DIR" submodule --quiet foreach --recursive 'git fetch --quiet --all' || true
+    git_logged -C "$REPO_DIR" submodule --quiet update --init --recursive || true
     local commit
     commit=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo "")
     if [ "$commit" == "$last_commit" ]; then
-      echo "No changes detected: $commit"
+      step "No new commit, still at ${commit:0:12}"
       # no updates
       return 3
     fi
-    report "Info: Detected new commit: $commit"
+    step "New commit ${commit:0:12}: $(git -C "$REPO_DIR" log -1 --format=%s 2>/dev/null)"
     return 0
   else
     git_clone "$repo_url" "$repo_branch" || return 1
@@ -124,6 +166,10 @@ clone_or_pull_repo() {
 }
 
 decrypt_files() {
+  if [[ -n "$(find "$REPO_DIR" -type f -iname \*.enc -print -quit)" ]]; then
+    step "Decrypting the encrypted files"
+  fi
+
   IAC_FILE_PASSPHRASE="$(jq -r '.system_file_password // empty' "$CONFIG_PATH")"
   export IAC_FILE_PASSPHRASE
 
@@ -283,7 +329,7 @@ apply_system_json_if_changed() {
 
   if [[ "${differs}" == "0" ]]; then
     if [[ "${SYSTEM_TYPE}" == "cuos" ]]; then
-      report "Info: Applying new system.json via socket..."
+      step "Applying the new system.json; if it needs an OS update, the device reboots"
       local update_res
       update_res="$(echo "${merged_config}" | jq '{"config": ., "replace": true}' \
         | cuos_api "update:json" "-")"
@@ -296,7 +342,7 @@ apply_system_json_if_changed() {
         return 2
       fi
     else # assuming local type
-      report "Info: Applying new system.json directly..."
+      step "Applying the new system.json"
       echo "${merged_config}" | jq . >"${CONFIG_PATH}"
     fi
   else
@@ -319,13 +365,12 @@ run_docker_compose_build() {
   fi
   # resolve symlinks to get the absolute path
   compose_file="$(realpath "$compose_file")"
-  echo "Running docker-compose from $compose_file..."
   if ! "$DOCKERCOMPOSE" -f "$compose_file" config >/dev/null 2>&1; then
     report "Error: Invalid docker-compose file: $compose_file"
     return 1
   fi
   # Run docker-compose with the resolved absolute path
-  echo "Starting services with docker-compose..."
+  step "Building the images the services define themselves"
   export COMPOSE_PROJECT_NAME="${IAC_COMPOSE_PROJECT_NAME:-"iac"}"
 
   "$DOCKERCOMPOSE" -f "$compose_file" build --pull || {
@@ -342,13 +387,12 @@ run_docker_compose() {
   fi
   # resolve symlinks to get the absolute path
   compose_file="$(realpath "$compose_file")"
-  echo "Running docker-compose from $compose_file..."
   if ! "$DOCKERCOMPOSE" -f "$compose_file" config >/dev/null 2>&1; then
     report "Error: Invalid docker-compose file: $compose_file"
     return 1
   fi
   # Run docker-compose with the resolved absolute path
-  echo "Starting/Updating Docker Compose services."
+  step "Fetching the service images"
   export COMPOSE_PROJECT_NAME="${IAC_COMPOSE_PROJECT_NAME:-"iac"}"
 
   "$DOCKERCOMPOSE" -f "$compose_file" pull -q || {
@@ -360,21 +404,22 @@ run_docker_compose() {
     return 1
   }
 
+  step "Starting the services"
   "$DOCKERCOMPOSE" \
     -f "$compose_file" \
     up -d \
     "$@" \
     --remove-orphans \
-    --pull never
+    --pull never \
+    || report "Error: docker compose could not start every service."
 
-  docker image prune -a -f --filter "label!=dev.cuos.system" --filter "until=96h" || true
-  docker builder prune --keep-storage 2g -f 2>/dev/null || true
-
-  report "Started/Updated Docker Compose services."
+  docker image prune -a -f --filter "label!=dev.cuos.system" --filter "until=96h" >/dev/null || true
+  docker builder prune --keep-storage 2g -f >/dev/null 2>&1 || true
 }
 
 docker_compose_check_digests() {
   local compose_file="$1"
+  local unpinned=""
 
   images=$("$DOCKERCOMPOSE" -f "$compose_file" config | yq -c '.services[]' -)
 
@@ -384,14 +429,13 @@ docker_compose_check_digests() {
     actual_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "${image_name}" | cut -d'@' -f2)
 
     if [[ "$expected_digest" == "null" || -z "$expected_digest" ]]; then
-      echo "No digest specified for ${image_name}. Skipping check."
+      unpinned+="${unpinned:+, }${image_name}"
     elif [[ "$actual_digest" != "$expected_digest" ]]; then
-      echo "Digest mismatch for ${image_name}"
-      echo "  Expected: $expected_digest"
-      echo "  Actual:   $actual_digest"
+      report "Error: Digest mismatch for ${image_name}: expected ${expected_digest}, got ${actual_digest}"
       return 1
     fi
   done <<< "$images"
+  [[ -z "${unpinned}" ]] || step "Not pinned by digest: ${unpinned}"
   return 0
 }
 
@@ -436,7 +480,7 @@ perform_update() {
   # branch below never looks at system.json.
   if [[ "${state}" != "0" ]] && \
       [[ "${subdir}" != "$(get_state '.iac_subdir // "%"')" ]]; then
-    report "Info: iac_repo_subdir is now '${subdir:-<repo root>}'."
+    report "iac_repo_subdir is now '${subdir:-<repo root>}'."
     state=0
   fi
 
@@ -549,20 +593,42 @@ report_signing_status() {
     message="Commit signature verification is OFF: no iac_repo_signing_keys in the configuration. Every commit in the IaC repository is applied unchecked."
   fi
 
-  report "${message}"
+  if [[ "${level}" == "warning" ]]; then
+    report "Warning: ${message}"
+  else
+    report "${message}"
+  fi
+  # A "local" system has nobody to tell.
+  [[ -S "${SOCKET_PATH}" ]] || return 0
   jq -n --arg id "${id}" --arg level "${level}" --arg message "${message}" \
     '{id: $id, level: $level, message: $message}' \
     | cuos_api "report" - || true
 }
 
+# Seconds as a person reads them.
+duration() {
+  if (( $1 >= 3600 )); then
+    printf '%dh%02dm' "$(( $1 / 3600 ))" "$(( $1 % 3600 / 60 ))"
+  else
+    printf '%dm%02ds' "$(( $1 / 60 ))" "$(( $1 % 60 ))"
+  fi
+}
+
 check_update() {
+  trace_on_request
+  step "$(date '+%Y-%m-%d %H:%M:%S %Z') Checking for updates"
+
   if [ ! -f "$CONFIG_PATH" ]; then
     report "Error: $CONFIG_PATH not found, waiting..." >&2
     isleep 10
     exit 1
   fi
   report_signing_status
-  perform_update
+  if perform_update; then
+    step "Up to date"
+  else
+    report "Error: The update failed: $(get_state '.iac_state')"
+  fi
   perform_update_os_if_not_tagged
   # TODO: Self update
 
@@ -578,6 +644,11 @@ check_update() {
 
   startup_done
 
+  if [[ "${POLL_INTERVAL}" == "infinity" ]]; then
+    step "Next check when an update is triggered (iac_manual_updates)"
+  elif [[ "${POLL_INTERVAL}" =~ ^[0-9]+$ ]]; then
+    step "Next check in $(duration "${POLL_INTERVAL}")"
+  fi
 
   # if sleep was killed, than force direct os update
   isleep "$POLL_INTERVAL" || counter=999
@@ -586,7 +657,9 @@ check_update() {
 
 # sleep randomly, to reduce concurrent traffic on update servers:
 sleep_randomly() {
-  isleep "$(( RANDOM % 180 ))"
+  local seconds="$(( RANDOM % 180 ))"
+  step "First check in ${seconds}s"
+  isleep "${seconds}"
 }
 
 sleep_on_manual_updates() {
@@ -598,6 +671,7 @@ sleep_on_manual_updates() {
   if jq -e '.iac_manual_updates == true' "${CONFIG_PATH}" > /dev/null; then
     ensure_start
     startup_done
+    step "Next check when an update is triggered (iac_manual_updates)"
     isleep infinity || counter=999
     set_state '.iac_state = "updating"'
   else
@@ -608,36 +682,47 @@ sleep_on_manual_updates() {
 # Start a UNIX socket server that executes /api/trigger for each connection.
 # This makes the `trigger` script callable via the socket at ${SOCKET_PATH}.
 IAC_SOCKET_PATH="/socket/cuos-iac.sock"
-IAC_SOCKET_DIR=$(dirname "${IAC_SOCKET_PATH}")
-mkdir -p "${IAC_SOCKET_DIR}"
-rm -f "${IAC_SOCKET_PATH}" || true
 
 start_socket() {
+  mkdir -p "$(dirname "${IAC_SOCKET_PATH}")"
+  rm -f "${IAC_SOCKET_PATH}" || true
+
   # Use fork to handle multiple connections.
   socat UNIX-LISTEN:"${IAC_SOCKET_PATH}",fork,mode=666,unlink-close EXEC:"/api/trigger" &
 
   IAC_SOCAT_PID="$!"
   # Ensure socat is stopped when the container exits.
-  trap 'echo "Stopping socat"; kill "${IAC_SOCAT_PID}" 2>/dev/null || true; exit 0' EXIT INT TERM
+  trap 'step "Stopping"; kill "${IAC_SOCAT_PID}" 2>/dev/null || true; exit 0' EXIT INT TERM
 }
 
 startup_state=0
 startup_done() {
   if [[ "${startup_state}" == "0" ]]; then
     startup_state=1
+    [[ -S "${SOCKET_PATH}" ]] || return 0
     jq '{"message": ("IaC WebUI reachable via http://"+(.hostname//"<MY IP>")+":8030/ if activated.")}' "${CONFIG_PATH}" | cuos_api "report_app_ready" -
   fi
 }
 
 
-init_state
+main() {
+  trap 'echo "Broken pipe detected!"' PIPE
 
-do_update_ca_certificates
+  step "Starting the IaC manager"
+  init_state
 
-start_socket
+  do_update_ca_certificates
 
-sleep_on_manual_updates
+  start_socket
 
-while true; do
-  check_update
-done
+  sleep_on_manual_updates
+
+  while true; do
+    check_update
+  done
+}
+
+# Execute main only if script is run, not sourced
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

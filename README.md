@@ -134,6 +134,16 @@ The interval is shortened by a random few minutes, so a fleet does not hit the
 registry in lockstep. `cuos trigger-update` on the device, the WebUI's button and
 `tool.sh update-iac-local` all wake the loop early.
 
+### Following what the manager does
+
+`docker logs cuos-app` shows one line per step, marked `==>`, and the errors.
+Credentials in a repository URL are left out.
+
+For a full trace, run `docker exec cuos-app touch /volume/debug-trace`. From the
+next cycle on, the cycle's trace is in `/tmp/cuos-iac.trace` inside the
+container. It contains the configuration with every secret in it, so do not pass
+it on unread, and remove `/volume/debug-trace` when you are done.
+
 ### Where the manager sits on a CuOS system
 
 CuOS starts exactly one container of its own and leaves the rest to it — the
