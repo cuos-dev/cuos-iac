@@ -150,14 +150,36 @@ do_update_ca_certificates() {
   fi
 }
 
+# The commit this cycle is about. Not HEAD: a refused one never gets there.
+candidate_commit=""
+# Set while a submodule is missing: the commit is applied, but not recorded, so
+# that the next cycle applies it again, with the submodule.
+submodules_missing=""
+
+# How many submodules of the checkout $1 have their files.
+count_submodules() {
+  git -C "$1" submodule status --recursive 2>/dev/null | grep -c '^[^-]'
+}
+
 # Submodules at the commits the checkout $1 names. One that cannot be reached
 # does not hold up the rest; what needs its files fails by itself.
 update_submodules() {
+  local path
+  submodules_missing=""
+  # Docker creates a missing bind source as an empty directory, and git refuses
+  # to clone over it.
+  while IFS= read -r path; do
+    [[ ! -d "$1/${path}" ]] || find "$1/${path}" -mindepth 1 -type d -empty -delete
+  done < <(git -C "$1" submodule status 2>/dev/null | sed -n 's/^-[0-9a-f]* //p')
+
   git_logged -C "$1" submodule --quiet sync --recursive || true
   git_logged -C "$1" submodule --quiet update --init --recursive || true
   git_logged -C "$1" submodule --quiet foreach --recursive 'git fetch --quiet --all' || true
   git_logged -C "$1" submodule --quiet update --init --recursive \
-    || report "Warning: Not every submodule could be fetched."
+    || {
+      submodules_missing=1
+      report "Warning: Not every submodule could be fetched. Trying again with the next check."
+    }
 }
 
 # $1 the URL, $2 the branch or tag, if one is configured. A new checkout in place
@@ -170,8 +192,17 @@ git_clone() {
   [[ -z "${repo_branch}" ]] || branch_args=(--branch "${repo_branch}")
 
   step "Cloning $(display_url "$repo_url")${repo_branch:+, branch ${repo_branch}}"
-  rm -rf "${new_dir}" "${old_dir}"
+  if ! rm -rf "${new_dir}" "${old_dir}"; then
+    report "Error: Could not remove an earlier checkout beside ${REPO_DIR}."
+    return 1
+  fi
   if ! git_logged clone --quiet "${branch_args[@]}" "$repo_url" "${new_dir}"; then
+    rm -rf "${new_dir}"
+    return 1
+  fi
+  # The default branch of the repository may be one that is gone.
+  if ! candidate_commit="$(git -C "${new_dir}" rev-parse --quiet --verify 'HEAD^{commit}')"; then
+    report "Error: The repository has no commit on its default branch. Set iac_repo_branch."
     rm -rf "${new_dir}"
     return 1
   fi
@@ -180,18 +211,25 @@ git_clone() {
     return 2
   fi
   update_submodules "${new_dir}"
+  if [[ -n "${submodules_missing}" ]] \
+      && (( $(count_submodules "${new_dir}") < $(count_submodules "${REPO_DIR}") )); then
+    report "Error: Keeping the checkout: it has a submodule that is out of reach now."
+    rm -rf "${new_dir}"
+    return 1
+  fi
 
+  # Whatever its commit is: the decrypted files are not there yet. Before the
+  # swap, or a power loss after it would leave it at that.
+  set_state 'del(.iac_commit)'
   if [[ -d "${REPO_DIR}" ]]; then
-    mv "${REPO_DIR}" "${old_dir}" || return 1
     # What is mounted from the old checkout is not in the new one.
     request_recreate
+    mv -T "${REPO_DIR}" "${old_dir}" || return 1
   fi
-  if ! mv "${new_dir}" "${REPO_DIR}"; then
+  if ! mv -T "${new_dir}" "${REPO_DIR}"; then
     restore_checkout
     return 1
   fi
-  # Whatever its commit is: the decrypted files are not there yet.
-  set_state 'del(.iac_commit)'
   # A service may still be writing into it; the next clone tries again.
   rm -rf "${old_dir}" 2>/dev/null || true
   return 0
@@ -200,7 +238,7 @@ git_clone() {
 # Interrupted between the two moves of git_clone, there is only the old one.
 restore_checkout() {
   if [[ ! -e "${REPO_DIR}" && -d "${REPO_DIR}.old" ]]; then
-    mv "${REPO_DIR}.old" "${REPO_DIR}"
+    mv -T "${REPO_DIR}.old" "${REPO_DIR}"
   fi
 }
 
@@ -208,21 +246,28 @@ restore_checkout() {
 # now, also if its history was rewritten. Returns 0 if it is there, 1 if the
 # repository gave no answer, 2 if the commit is refused - the checkout stays then
 # -, 3 if only a new clone helps.
+fetch_repo() {
+  # Not the submodules: one out of reach would fail all of it.
+  git_logged -C "$REPO_DIR" fetch --quiet --no-recurse-submodules \
+    --prune --prune-tags --force
+}
 update_checkout() {
   local repo_url="$1" repo_branch="$2"
   local ref commit checkout_args
 
-  if ! git_logged -C "$REPO_DIR" fetch --quiet --prune --tags --force; then
+  if ! fetch_repo; then
     # Out of reach is no reason for a new clone; a checkout that cannot fetch
     # from a repository within reach is.
     git ls-remote --quiet "$repo_url" >/dev/null 2>&1 || return 1
-    return 3
+    fetch_repo || return 3
   fi
 
   local branch="${repo_branch}"
   if [[ -z "${branch}" ]]; then
     # The default branch it was cloned with. Gone means there is another one.
-    branch="$(git -C "$REPO_DIR" symbolic-ref --quiet --short HEAD)" || return 3
+    # Not --short: that is "heads/main" once there is a tag "main".
+    branch="$(git -C "$REPO_DIR" symbolic-ref --quiet HEAD)" || return 3
+    branch="${branch#refs/heads/}"
   fi
   ref="refs/remotes/origin/${branch}"
   checkout_args=(-B "${branch}" "${ref}")
@@ -236,6 +281,7 @@ update_checkout() {
     return 1
   fi
 
+  candidate_commit="${commit}"
   verify_commit "$REPO_DIR" "${commit}" || return 2
 
   if [[ "$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)" != "${commit}" ]]; then
@@ -341,9 +387,7 @@ verify_commit() {
   fi
 
   echo "${signing_keys}" >"${SIGNING_KEYS_FILE}"
-  git -C "$1" config gpg.ssh.allowedSignersFile "${SIGNING_KEYS_FILE}"
-
-  git -C "$1" verify-commit "$2"
+  git -C "$1" -c gpg.ssh.allowedSignersFile="${SIGNING_KEYS_FILE}" verify-commit "$2"
   return "$?"
 }
 
@@ -503,10 +547,10 @@ prune_images() {
 }
 
 # The images just pulled are not in use, and one built long ago counts as old. So
-# not after a first failure; but one that lasts must not fill the disk, and may
-# come from a full one.
+# not after a first failure; but one that lasts may come from a full disk. Once
+# per commit: what is deleted here is downloaded again with the next try.
 prune_after_failures() {
-  [[ "$(get_state '.iac_failures // 0')" -lt 3 ]] || prune_images
+  [[ "$(get_state '.iac_failures // 0')" != "3" ]] || prune_images
 }
 
 run_docker_compose() {
@@ -536,9 +580,9 @@ run_docker_compose() {
   }
 
   local up_args=()
-  if [[ "$(get_state '.iac_force_recreate // 0')" -gt 0 ]]; then
+  if [[ "$(get_state '(.iac_force_recreate | numbers) // 0')" -gt 0 ]] \
+      && set_state '.iac_force_recreate -= 1'; then
     up_args=(--force-recreate)
-    set_state '.iac_force_recreate -= 1'
   fi
 
   local up_failed=""
@@ -682,7 +726,9 @@ perform_update() {
     if [[ -z "${failed}" ]]; then
       local commit
       commit="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo "")"
-      set_state --arg commit "${commit}" '.iac_commit = $commit'
+      if [[ -z "${submodules_missing}" ]]; then
+        set_state --arg commit "${commit}" '.iac_commit = $commit'
+      fi
       set_state '.last_iac_update = (now | todate)'
       counter=0
     else
@@ -710,8 +756,10 @@ ensure_start() {
     REPO_DIR_SUBDIR="/$subdir"
   fi
 
-  # An older version left a refused commit in the checkout.
-  if ! verify_commit "$REPO_DIR" HEAD; then
+  # An older version left a refused commit in the checkout. One that was applied
+  # had been verified, with the keys of that time.
+  if [[ "$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)" != "$(get_state '.iac_commit')" ]] \
+      && ! verify_commit "$REPO_DIR" HEAD; then
     report "Error: Could not verify the commit of the checkout. Not starting it."
     set_state '.iac_state = "verification failed"'
     return 1
@@ -794,7 +842,7 @@ record_result() {
     set_state 'del(.iac_failures, .iac_failed_commit)'
     return
   fi
-  commit="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"
+  commit="${candidate_commit:-"$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"}"
   set_state --arg commit "${commit}" '
     .iac_failures = (if .iac_failed_commit == $commit then .iac_failures // 0 else 0 end) + 1
     | .iac_failed_commit = $commit'

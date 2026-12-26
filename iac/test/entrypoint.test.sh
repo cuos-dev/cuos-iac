@@ -35,6 +35,8 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 git config --global "url.file://${WORK_DIR}/src.insteadOf" \
   "https://user:CANARY_TOKEN@git.example.invalid/iac.git"
 
+git config --global protocol.file.allow always
+
 git init -q -b main "${WORK_DIR}/src"
 echo "services: {}" >"${WORK_DIR}/src/docker-compose.yml"
 echo '{"hostname": "h", "fleet_secret": "CANARY_FLEET"}' >"${WORK_DIR}/src/system.json"
@@ -211,7 +213,7 @@ expect "and the containers get its files" "1" recreated
 git -C "${WORK_DIR}/src" commit -q --amend --allow-empty -m "fifth, rewritten"
 git -C "${WORK_DIR}/src" commit -q --allow-empty -m "sixth version"
 cycle rewritten
-expect "a rewritten history is cloned anew" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
+expect "a rewritten history is followed" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
   git -C "${T_REPO_DIR}" rev-parse HEAD
 expect "all of that without a secret" "0 0 0 0" \
   echo "$(canaries redeploy_fails) $(canaries offline) $(canaries broken) $(canaries rewritten)"
@@ -268,6 +270,24 @@ in_src tag -f v1 >/dev/null
 cycle tag_moved
 expect "a tag that moved is followed" "$(in_src rev-parse HEAD)" in_repo rev-parse HEAD
 
+expect "a tag that moved needs no new clone" "no" has tag_moved "==> Cloning"
+in_src tag -d v1 >/dev/null
+configure '.iac_repo_branch = "v1"'
+cycle tag_gone
+expect "a tag that is gone: an error" "yes" \
+  has tag_gone "Error: The repository has no branch or tag 'v1'."
+
+configure "del(.iac_repo_branch)"
+cycle back_from_tag
+in_src tag main
+cycle tag_main
+rm -f "${UP_LOG}"
+configure "del(.iac_repo_branch)"
+cycle tag_main_again
+expect "a tag named like the default branch: nothing cloned, nothing recreated" "no 0" \
+  echo "$(has tag_main_again "==> Cloning") $(recreated)"
+in_src tag -d main >/dev/null
+
 configure '.iac_repo_branch = "main"'
 cycle back_to_branch
 in_src branch -m main other
@@ -290,6 +310,73 @@ cycle interrupted
 expect "a swap that was interrupted: the old checkout is back" "yes" \
   bash -c '[[ -d "$1/.git" ]] && echo yes' _ "${T_REPO_DIR}"
 mv "${WORK_DIR}/src.away" "${WORK_DIR}/src"
+
+# A clone at the commit that is there, killed right after the swap.
+in_src commit -q --allow-empty -m "before the kill"
+cycle before_kill
+touch "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
+KEPT="$(in_src rev-parse HEAD)"
+in_src commit -q --allow-empty -m "temporary"
+bash -c 'source "$1"; decrypt_files() { kill -9 $$; }; init_state; perform_update' _ \
+  "${TEST_DIR}/../entrypoint.sh" >/dev/null 2>&1
+rm -f "${T_REPO_DIR}/.env"
+cycle after_kill
+expect "killed after the swap: decrypted by the next cycle" "DB=CANARY_FILE" cat "${T_REPO_DIR}/.env"
+in_src reset -q --hard "${KEPT}"
+cycle kill_over
+
+# The default branch of the repository is gone, its HEAD still names it.
+in_src checkout -q --detach
+in_src branch -m main elsewhere
+in_src symbolic-ref HEAD refs/heads/main
+configure "del(.iac_repo_branch)"
+cycle no_head
+expect "a clone without a commit does not replace the checkout" "${KEPT}" in_repo rev-parse HEAD
+expect "and is an error" "yes" has no_head "Error: The repository has no commit on its default branch"
+in_src branch -m elsewhere main
+in_src reset -q --hard
+configure .
+cycle head_again
+
+# A submodule that is there, then out of reach, then back.
+git init -q -b main "${WORK_DIR}/sub"
+echo one >"${WORK_DIR}/sub/file"
+git -C "${WORK_DIR}/sub" add file
+git -C "${WORK_DIR}/sub" commit -qm one
+in_src submodule --quiet add "file://${WORK_DIR}/sub" sub 2>/dev/null
+in_src commit -qm "submodule"
+cycle sub_there
+expect "a submodule is fetched" "one" cat "${T_REPO_DIR}/sub/file"
+echo two >"${WORK_DIR}/sub/file"
+git -C "${WORK_DIR}/sub" commit -qam two
+git -C "${WORK_DIR}/src/sub" pull -q
+in_src commit -qam "submodule: two"
+mv "${WORK_DIR}/sub" "${WORK_DIR}/sub.away"
+rm -f "${UP_LOG}"
+cycle sub_away
+expect "out of reach: its files stay, no clone, nothing recreated" "one no 0" \
+  echo "$(cat "${T_REPO_DIR}/sub/file") $(has sub_away "==> Cloning") $(recreated)"
+touch "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
+in_src commit -q --allow-empty -m "for a clone"
+cycle sub_away_clone
+expect "out of reach, in a new clone: the checkout with its files stays" "one" \
+  cat "${T_REPO_DIR}/sub/file"
+rm -f "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
+cycle sub_still_away
+mv "${WORK_DIR}/sub.away" "${WORK_DIR}/sub"
+cycle sub_back
+expect "back: the commit was not recorded, so it is applied with it" "two ${#KEPT}" \
+  echo "$(cat "${T_REPO_DIR}/sub/file") $(jq -r '.iac_commit | length' "${T_STATE_FILE}")"
+expect "back: applied once more" "yes" has sub_back "==> New commit"
+expect "back: recorded" "$(in_src rev-parse HEAD)" jq -r .iac_commit "${T_STATE_FILE}"
+# What docker leaves for a bind source that is missing.
+rm -rf "${T_REPO_DIR}/.git/modules/sub" "${T_REPO_DIR}/sub"
+mkdir -p "${T_REPO_DIR}/sub/data/dir"
+cycle sub_dirs
+expect "empty directories in its place do not keep it away" "two" cat "${T_REPO_DIR}/sub/file"
+in_src rm -qf sub
+in_src commit -qm "no submodule"
+cycle sub_gone
 
 # A submodule out of reach, with a first install.
 in_src update-index --add --cacheinfo "160000,$(in_src rev-parse HEAD),sub"
@@ -326,12 +413,16 @@ expect "unsigned, in a new clone: the checkout stays, decrypted files included" 
   "${SIGNED_COMMIT} DB=CANARY_FILE" echo "$(in_repo rev-parse HEAD) $(cat "${T_REPO_DIR}/.env")"
 rm -f "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
 
+other_key() { sed 's/.*/.iac_repo_signing_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]/' <<<""; }
 start_only() {
   rm -f "${UP_LOG}"
   bash -c 'source "$1"; init_state; ensure_start' _ "${TEST_DIR}/../entrypoint.sh" >/dev/null 2>&1
   echo "$? $(grep -c "" "${UP_LOG}" 2>/dev/null)"
 }
 expect "start of a manual device: a signed checkout" "0 1" start_only
+configure "$(other_key)"
+expect "start of a manual device: applied before its key was replaced" "0 1" start_only
+configure "${SIGNED}"
 git -C "${T_REPO_DIR}" commit -q --allow-empty -m "left there by an older version"
 expect "start of a manual device: a refused one is not started" "1 " start_only
 in_src reset -q --hard "${SIGNED_COMMIT}"
@@ -395,6 +486,18 @@ results() {
     HEAD_NOW=b; record_result 1; printf "%s " "$(n)"
     record_result 0; n' _ "${TEST_DIR}/../entrypoint.sh" "${WORK_DIR}"
 }
+refused_twice() {
+  bash -c 'source "$1"; STATE_FILE="$2/results.json"; echo "{}" >"${STATE_FILE}"
+    candidate_commit=a; record_result 1; record_result 1; candidate_commit=b; record_result 1
+    get_state .iac_failures' _ "${TEST_DIR}/../entrypoint.sh" "${WORK_DIR}"
+}
+expect "failures: by the commit that was refused, not HEAD" "1" refused_twice
+prunes() {
+  bash -c 'source "$1"; STATE_FILE="$2/results.json"; prune_images() { echo prune; }
+    for n in 0 1 2 3 4 5 9; do echo "{\"iac_failures\": $n}" >"${STATE_FILE}"; prune_after_failures; done | grep -c prune' _ \
+    "${TEST_DIR}/../entrypoint.sh" "${WORK_DIR}"
+}
+expect "a failure that lasts prunes the images once" "1" prunes
 expect "failures: counted per commit, gone with a success" "2 1 0" results
 
 

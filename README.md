@@ -229,6 +229,12 @@ it checks a commit out. One that does not verify is not applied, and `iac_state`
 A commit signed by a key that is not listed is rejected with
 `No principal matched`.
 
+**To replace a key**, list the new one beside the old one first and remove the old
+one with a later commit, signed with the new key. The commit that is on the
+device has to verify as well: if only its old key goes, the state is
+`verification failed` until a commit with the new key follows. What was applied
+before goes on running, also after a restart.
+
 What is checked is the **key**. Any listed key verifies any commit, whoever
 authored it — this is a list of keys that may deploy, not a record of who may
 deploy as whom. Remove a key from the list to remove that person's access.
