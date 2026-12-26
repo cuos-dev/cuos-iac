@@ -143,6 +143,15 @@ function iacApi(app_command, data = {}) {
 
 app.use(auth);
 
+// A repository URL without user, password and query, as display_url in
+// iac/entrypoint.sh: an "@" after a "?" can belong to either of them.
+function displayUrl(url) {
+  const [, scheme, rest] = /^([a-z+]+:\/\/)?(.*)$/is.exec(url || '');
+  if (!scheme) return rest;
+  if (/\?.*@/s.test(rest)) return `${scheme}<hidden>`;
+  return scheme + rest.replace(/\?.*$/s, '').replace(/^.*@/s, '');
+}
+
 app.get('/', async (req, res) => {
   const p_state = iacApi('cuos:state');
   const p_resources = iacApi('cuos:resources');
@@ -155,8 +164,8 @@ app.get('/', async (req, res) => {
   const app_state = await p_app_state;
   const log = await p_log;
   const last_10_logs = (Array.isArray(log) ? log.slice(-100).reverse() : []);
-  const iac_repo_name = (config['iac_repo_url'] || '').replace(/\?.*$/, '').replace(/^https?:\/\/.+\//, '').replace(/^git@.+:/, '').replace(/\.git$/, '');
-  const iac_repo_url = (config['iac_repo_url'] || '').replace(/^(https?:\/\/).*@/, '$1').replace(/\?.*$/, '').replace(/^git@/, 'https:\/\/').replace(/\.git$/, '');
+  const iac_repo_name = displayUrl(config['iac_repo_url']).replace(/^https?:\/\/.+\//, '').replace(/^git@.+:/, '').replace(/\.git$/, '');
+  const iac_repo_url = displayUrl(config['iac_repo_url']).replace(/^git@/, 'https:\/\/').replace(/\.git$/, '');
   const iac_repo_branch = config['iac_repo_branch'] || 'main';
   const iac_poll_interval = config['iac_poll_interval'] || 21600;
   const iac_manual_updates = config['iac_manual_updates'] || false;

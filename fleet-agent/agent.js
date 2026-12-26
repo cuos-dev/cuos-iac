@@ -27,6 +27,7 @@ const fleetSecret = systemConfig.fleet_secret || process.env.FLEET_SECRET || 'ch
 const tags = systemConfig.fleet_tags || [];
 // For the server to show. A token in it is none of its business.
 const repoUrl = (systemConfig.iac_repo_url || '')
+  .replace(/^([a-z+]+:\/\/).*\?.*@.*$/i, '$1<hidden>')
   .replace(/^([a-z+]+:\/\/)(?:.*@)?([^?]*).*$/i, '$1$2');
 const repoBranch = systemConfig.iac_repo_branch || 'main';
 const heartbeatIntervalSec = systemConfig.heartbeat_interval_sec || 30;
