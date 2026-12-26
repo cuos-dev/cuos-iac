@@ -411,7 +411,10 @@ run_docker_compose() {
     "$@" \
     --remove-orphans \
     --pull never \
-    || report "Error: docker compose could not start every service."
+    || {
+      report "Error: docker compose could not start every service."
+      return 1
+    }
 
   docker image prune -a -f --filter "label!=dev.cuos.system" --filter "until=96h" >/dev/null || true
   docker builder prune --keep-storage 2g -f >/dev/null 2>&1 || true

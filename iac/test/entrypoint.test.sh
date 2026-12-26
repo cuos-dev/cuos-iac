@@ -22,7 +22,8 @@ stub docker 'exit 0'
 # yq -c '.services[]' - lists the services, yq -r '.image' reads one.
 stub yq 'if [[ "$1" == "-r" ]]; then jq "$@"; else cat; fi'
 stub update-ca-certificates 'echo noise'
-stub compose '[[ "$3" != "config" ]] || echo "{\"image\": \"app:1\", \"environment\": {\"DB\": \"CANARY_ENV\"}}"'
+stub compose '[[ "$3" != "up" ]] || exit "${MOCK_UP_RC:-0}"
+[[ "$3" != "config" ]] || echo "{\"image\": \"app:1\", \"environment\": {\"DB\": \"CANARY_ENV\"}}"'
 export PATH="${WORK_DIR}/bin:${PATH}"
 
 export HOME="${WORK_DIR}" GIT_CONFIG_NOSYSTEM=1
@@ -58,7 +59,8 @@ cp "${T_CONFIG_PATH}" "${WORK_DIR}/system.before.json"
 cycle() {
   bash -c '
     source "$1"
-    isleep() { :; }
+    # The state while the manager waits; afterwards it reads "updating".
+    isleep() { [[ -z "${AT_END:-}" ]] || cp "${STATE_FILE}" "${AT_END}"; }
     init_state
     check_update' _ "${TEST_DIR}/../entrypoint.sh" >"${WORK_DIR}/$1" 2>&1
 }
@@ -102,6 +104,32 @@ cp "${WORK_DIR}/system.before.json" "${T_CONFIG_PATH}"
 cycle untraced
 expect "trace no longer requested: the file goes" "no" \
   bash -c '[[ -e "$1" ]] && echo yes || echo no' _ "${T_TRACE_FILE}"
+
+# Services that do not start: the cycle failed, and the commit is tried again.
+state_of() { jq -r '.iac_state' "${WORK_DIR}/$1.state"; }
+applied="$(jq -r .iac_commit "${T_STATE_FILE}")"
+git -C "${WORK_DIR}/src" commit -q --allow-empty -m "fourth version"
+export AT_END="${WORK_DIR}/up_failed.state"
+MOCK_UP_RC=1 cycle up_failed
+expect "up fails: the state says so" "docker compose failed" state_of up_failed
+expect "up fails: the log does" "yes" \
+  has up_failed "Error: The update failed: docker compose failed"
+expect "up fails: and not that all is well" "no" has up_failed "==> Up to date"
+expect "up fails: the commit does not count as applied" "${applied}" \
+  jq -r .iac_commit "${T_STATE_FILE}"
+cp "${WORK_DIR}/system.before.json" "${T_CONFIG_PATH}"
+export AT_END="${WORK_DIR}/up_again.state"
+cycle up_again
+expect "up again: the same commit is applied" "yes" has up_again ": fourth version"
+expect "up again: running" "running" state_of up_again
+expect "up again: recorded" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
+  jq -r .iac_commit "${T_STATE_FILE}"
+cp "${WORK_DIR}/system.before.json" "${T_CONFIG_PATH}"
+export AT_END="${WORK_DIR}/up_later.state"
+MOCK_UP_RC=1 cycle up_later
+expect "up fails without a new commit: the state says so" "docker compose failed" \
+  state_of up_later
+unset AT_END
 
 # A repository that cannot be reached: git names the URL in its error.
 rm -rf "${T_REPO_DIR}"
