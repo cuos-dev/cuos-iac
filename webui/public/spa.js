@@ -41,12 +41,17 @@ document.addEventListener('DOMContentLoaded', function() {
   const iacStateStr = document.querySelector('.timer-svg').dataset.iacState;
   const iacManualUpdates = document.querySelector('.timer-svg').dataset.iacManualUpdates;
   const lastUpdateStr = document.querySelector('.timer-svg').dataset.lastUpdate;
+  const nextCheckStr = document.querySelector('.timer-svg').dataset.nextCheck;
   let lastUpdate = lastUpdateStr ? new Date(lastUpdateStr) : new Date();
 
   function updateTimer() {
     let now = new Date();
     let elapsed = Math.floor((now - lastUpdate) / 1000);
     let remaining = Math.max(duration - elapsed, 0);
+    // Sooner than the interval after a failure.
+    if (nextCheckStr) {
+      remaining = Math.max(Math.floor((new Date(nextCheckStr) - now) / 1000), 0);
+    }
 
     if (iacStateStr === "updating") {
       state_updating(text, fg);
