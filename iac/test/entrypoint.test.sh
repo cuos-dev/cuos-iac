@@ -151,6 +151,103 @@ expect "redeploy: once" "no" bash -c '[[ -e "$1" ]] && echo yes || echo no' _ "$
 expect "redeploy: the commit is on record again" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
   jq -r .iac_commit "${T_STATE_FILE}"
 
+# From here on the repository says what the device has already, as it is once a
+# commit was applied.
+cp "${WORK_DIR}/system.before.json" "${WORK_DIR}/src/system.json"
+git -C "${WORK_DIR}/src" commit -qam "fifth version"
+cp "${WORK_DIR}/system.before.json" "${T_CONFIG_PATH}"
+cycle same
+recreated() { grep -c -- "--force-recreate" "${UP_LOG}" || true; }
+
+rm -f "${UP_LOG}"
+touch "${T_REDEPLOY_REQUEST}"
+MOCK_UP_RC=1 cycle redeploy_fails
+cycle redeploy_retry
+expect "redeploy: a retry recreates the containers as well" "2" recreated
+cycle redeploy_over
+expect "redeploy: and once it worked, no more" "2" recreated
+
+# Through the command, as a user asks for it.
+stub killall 'echo "sleep: no process found" >&2; exit 1'
+trigger() { bash "${TEST_DIR}/../api/trigger" redeploy 2>&1; }
+expect "trigger redeploy: says so, also while a cycle runs" "Redeploy requested" trigger
+expect "trigger redeploy: left a request" "yes" \
+  bash -c '[[ -f "$1" ]] && echo yes' _ "${T_REDEPLOY_REQUEST}"
+T_REDEPLOY_REQUEST="${WORK_DIR}/no/such/dir/request" \
+  expect_rc "trigger redeploy: a request that cannot be left is a failure" 1 trigger
+
+# $1 seconds, with the request there. "woken" if the sleep did not last.
+sleep_with_request() {
+  timeout 5 bash -c 'source "$1"; isleep "$2" && echo slept || echo woken' _ \
+    "${TEST_DIR}/../entrypoint.sh" "$1" 2>&1
+}
+expect "a request from before the sleep ends it, on a manual device too" "woken" \
+  sleep_with_request infinity
+rm -f "${T_REDEPLOY_REQUEST}"
+mkdir "${T_REDEPLOY_REQUEST}"
+expect "what cannot be a request does not keep it awake" "slept" sleep_with_request 0.1
+rmdir "${T_REDEPLOY_REQUEST}"
+
+# Offline: what runs has files of the checkout mounted.
+mv "${WORK_DIR}/src" "${WORK_DIR}/src.away"
+cycle offline
+expect "offline: the checkout stays, decrypted files included" "DB=CANARY_FILE" \
+  cat "${T_REPO_DIR}/.env"
+expect "offline: the cycle failed" "yes" has offline "Error: The update failed: pull repo failed"
+mv "${WORK_DIR}/src.away" "${WORK_DIR}/src"
+rm -f "${UP_LOG}"
+cycle online
+expect "online again: no new commit" "yes" has online "==> No new commit"
+expect "online again: containers are left alone" "0" recreated
+
+# A checkout that is broken, with the repository within reach.
+rm -rf "${T_REPO_DIR}/.git/objects"
+cycle broken
+expect "a broken checkout is cloned anew" "yes" has broken "==> Cloning"
+expect "a new clone of the same commit is decrypted" "DB=CANARY_FILE" cat "${T_REPO_DIR}/.env"
+expect "and the containers get its files" "1" recreated
+
+# History rewritten: no fast-forward.
+git -C "${WORK_DIR}/src" commit -q --amend --allow-empty -m "fifth, rewritten"
+git -C "${WORK_DIR}/src" commit -q --allow-empty -m "sixth version"
+cycle rewritten
+expect "a rewritten history is cloned anew" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
+  git -C "${T_REPO_DIR}" rev-parse HEAD
+expect "all of that without a secret" "0 0 0 0" \
+  echo "$(canaries redeploy_fails) $(canaries offline) $(canaries broken) $(canaries rewritten)"
+
+: >"${T_STATE_FILE}"
+cycle empty_state
+expect "an empty state file is repaired" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
+  jq -r .iac_commit "${T_STATE_FILE}"
+
+jq '.iac_poll_interval = "abc"' "${WORK_DIR}/system.before.json" >"${T_CONFIG_PATH}"
+cycle bad_interval
+expect "an invalid poll interval: the default" "yes" has bad_interval "Using 21600"
+cp "${WORK_DIR}/system.before.json" "${T_CONFIG_PATH}"
+expect "the time of the next check is on record" "true" \
+  jq '.iac_next_check | fromdate > now' "${T_STATE_FILE}"
+
+shown() { bash -c 'source "$1"; display_url "$2"' _ "${TEST_DIR}/../entrypoint.sh" "$1"; }
+expect "display_url: plain" "https://h/a/r.git" shown "https://h/a/r.git"
+expect "display_url: an @ in the password" "https://h/r.git" shown "https://u:p@ss@h/r.git"
+expect "display_url: a / in the password" "https://h/r.git" shown "https://u:p/ss@h/r.git"
+expect "display_url: a token in the query" "https://h/r.git" shown "https://h/r.git?private_token=S"
+expect "display_url: scp style has none" "git@h:a/r.git" shown "git@h:a/r.git"
+
+# $1 the configured URL, $2 what git says.
+redacted() {
+  jq -n --arg url "$1" '{iac_repo_url: $url}' >"${WORK_DIR}/url.json"
+  T_CONFIG_PATH="${WORK_DIR}/url.json" bash -c 'source "$1"; redact_urls <<<"$2"' _ \
+    "${TEST_DIR}/../entrypoint.sh" "$2"
+}
+expect "redact_urls: a password with a space" "fatal: 'https://h/r' is bad" \
+  redacted "https://u:p s@h/r" "fatal: 'https://u:p s@h/r' is bad"
+expect "redact_urls: another URL, @ and / in the password" "clone of 'https://h/r' failed" \
+  redacted "" "clone of 'https://u:p@/s@h/r' failed"
+expect "redact_urls: a token in the query" "clone of 'https://h/r' failed" \
+  redacted "" "clone of 'https://h/r?token=S' failed"
+
 # $1 failures, $2 poll interval; without the jitter.
 wait_for() {
   bash -c 'source "$1"; w="$(next_wait "$2" "$3")"; [[ "$w" =~ ^[0-9]+$ && "$w" != "$3" ]] && w=$(( w / 60 ))m; echo "$w"' _ \

@@ -41,9 +41,31 @@ report() {
   esac
 }
 
-# A URL without the credentials it may carry.
+# The URL $1 as it may be shown: without user, password and query. The host
+# comes after the last "@" - a password may hold one, or a "/", unencoded.
+display_url() {
+  local url="$1" scheme=""
+  if [[ "${url}" == *"://"* ]]; then
+    scheme="${url%%://*}://"
+    url="${url#*://}"
+    url="${url%%\?*}"
+    url="${url##*@}"
+  fi
+  printf '%s\n' "${scheme}${url}"
+}
+
+# Text of git without the credentials a URL in it may carry. The configured URL
+# is known and replaced as it is; of any other everything up to the last "@" of
+# the word goes, and the query.
 redact_urls() {
-  sed -E 's#(://)[^/@[:space:]]+@#\1#g'
+  local line url
+  url="$(jq -r '.iac_repo_url // empty' "${CONFIG_PATH}" 2>/dev/null)"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ -n "${url}" ]]; then
+      line="${line//"${url}"/"$(display_url "${url}")"}"
+    fi
+    printf '%s\n' "${line}"
+  done | sed -E -e 's#(://)[^[:space:]]*@#\1#g' -e 's#(://[^[:space:]?]*)\?[^[:space:]'"'"']*#\1#g'
 }
 
 # git, its messages without credentials. Only for calls whose output nobody
@@ -88,12 +110,18 @@ set_state() {
     new_state="$(jq \
       "$@" \
       "${STATE_FILE}")" || exit "$?"
-    echo "${new_state}" >"${STATE_FILE}"
+    # Whole or not at all: a full disk or a power loss would leave an empty file.
+    if ! echo "${new_state}" >"${STATE_FILE}.new" || ! sync "${STATE_FILE}.new"; then
+      rm -f "${STATE_FILE}.new"
+      report "Error: Could not write ${STATE_FILE}"
+      exit 1
+    fi
+    mv -f "${STATE_FILE}.new" "${STATE_FILE}"
   )
 }
 init_state() {
-  if [[ ! -f "${STATE_FILE}" ]] || \
-      ! jq . "${STATE_FILE}" >/dev/null 2>&1; then
+  # Not "jq .": that is content with an empty file, which stays empty then.
+  if ! jq -e 'type == "object"' "${STATE_FILE}" >/dev/null 2>&1; then
     echo "{}" >"${STATE_FILE}"
   fi
   set_state '.last_iac_start = (now | todate)'
@@ -110,19 +138,30 @@ do_update_ca_certificates() {
 }
 
 clone_or_pull_repo() {
+  # Beside the checkout, which goes only when there is a new one: services have
+  # files of it mounted, and a device that is offline has nothing else.
   git_clone() {
-    rm -rf "$REPO_DIR"
+    local new_dir="${REPO_DIR}.new"
+    rm -rf "$new_dir"
 
     local repo_url="$1"
     local repo_branch="${2:-""}"
-    step "Cloning $(redact_urls <<<"$repo_url")${repo_branch:+, branch ${repo_branch}}"
+    step "Cloning $(display_url "$repo_url")${repo_branch:+, branch ${repo_branch}}"
     if [ -n "$repo_branch" ]; then
-      git_logged clone --quiet --recurse-submodules --branch "$repo_branch" "$repo_url" "$REPO_DIR" || return 1
+      git_logged clone --quiet --recurse-submodules --branch "$repo_branch" "$repo_url" "$new_dir" || return 1
     else
-      git_logged clone --quiet --recurse-submodules "$repo_url" "$REPO_DIR" || return 1
+      git_logged clone --quiet --recurse-submodules "$repo_url" "$new_dir" || return 1
     fi
+    if [[ -d "$REPO_DIR" ]]; then
+      # What is mounted from the old checkout is not in the new one.
+      set_state '.iac_force_recreate = true'
+      rm -rf "$REPO_DIR"
+    fi
+    mv "$new_dir" "$REPO_DIR" || return 1
+    cloned=1
     return 0
   }
+  local cloned=""
   local repo_url
   repo_url="$(jq -r '.iac_repo_url // empty' "$CONFIG_PATH")"
   local repo_branch
@@ -144,17 +183,25 @@ clone_or_pull_repo() {
     last_commit="$(get_state '.iac_commit')"
     last_commit="${last_commit:-"$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"}"
 
-    if [ -n "$repo_branch" ]; then
-      git_logged -C "$REPO_DIR" checkout --quiet "$repo_branch" ||  git_clone "$repo_url" "$repo_branch" || return 1
+    if [[ -z "${cloned}" ]]; then
+      if ! git_logged -C "$REPO_DIR" fetch --quiet; then
+        # Out of reach is no reason for a new clone; a checkout that cannot fetch
+        # from a repository within reach is.
+        git ls-remote --quiet "$repo_url" >/dev/null 2>&1 || return 1
+        git_clone "$repo_url" "$repo_branch" || return 1
+      elif { [[ -n "$repo_branch" ]] && ! git_logged -C "$REPO_DIR" checkout --quiet "$repo_branch"; } \
+          || ! git_logged -C "$REPO_DIR" merge --quiet --ff-only '@{upstream}'; then
+        git_clone "$repo_url" "$repo_branch" || return 1
+      fi
     fi
-    git_logged -C "$REPO_DIR" pull --quiet || git_clone "$repo_url" "$repo_branch" || return 1
     git_logged -C "$REPO_DIR" submodule --quiet sync --recursive || true
     git_logged -C "$REPO_DIR" submodule --quiet update --init --recursive || true
     git_logged -C "$REPO_DIR" submodule --quiet foreach --recursive 'git fetch --quiet --all' || true
     git_logged -C "$REPO_DIR" submodule --quiet update --init --recursive || true
     local commit
     commit=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo "")
-    if [ "$commit" == "$last_commit" ]; then
+    # A new clone has none of the decrypted files, whatever its commit.
+    if [[ "$commit" == "$last_commit" && -z "${cloned}" ]]; then
       step "No new commit, still at ${commit:0:12}"
       # no updates
       return 3
@@ -406,20 +453,36 @@ run_docker_compose() {
     return 1
   }
 
+  # On record until it worked: a retry has to recreate them as well.
+  local up_args=()
+  if [[ "$(get_state '.iac_force_recreate')" == "true" ]]; then
+    up_args=(--force-recreate)
+  fi
+
+  local up_failed=""
   step "Starting the services"
   "$DOCKERCOMPOSE" \
     -f "$compose_file" \
     up -d \
-    "$@" \
+    "${up_args[@]}" \
     --remove-orphans \
     --pull never \
-    || {
-      report "Error: docker compose could not start every service."
-      return 1
-    }
+    || up_failed=1
+
+  docker builder prune --keep-storage 2g -f >/dev/null 2>&1 || true
+
+  if [[ -n "${up_failed}" ]]; then
+    report "Error: docker compose could not start every service."
+    # The images just pulled are not in use, and one built long ago counts as
+    # old. But a service that never starts must not fill the disk either.
+    [[ "$(get_state '.iac_failures // 0')" -ge 4 ]] || return 1
+  else
+    set_state 'del(.iac_force_recreate)'
+  fi
 
   docker image prune -a -f --filter "label!=dev.cuos.system" --filter "until=96h" >/dev/null || true
-  docker builder prune --keep-storage 2g -f >/dev/null 2>&1 || true
+
+  [[ -z "${up_failed}" ]]
 }
 
 docker_compose_check_digests() {
@@ -431,7 +494,7 @@ docker_compose_check_digests() {
   while IFS= read -r image; do
     image_name=$(echo "${image}" | yq -r '.image')
     expected_digest=$(echo "${image}" | jq -r '."x-digest" // empty')
-    actual_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "${image_name}" | cut -d'@' -f2)
+    actual_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "${image_name}" 2>/dev/null | cut -d'@' -f2)
 
     if [[ "$expected_digest" == "null" || -z "$expected_digest" ]]; then
       unpinned+="${unpinned:+, }${image_name}"
@@ -448,7 +511,14 @@ isleep() {
   sleep "$@" &
   local sleep_pid="$!"
 
-  wait -f "${sleep_pid}"
+  # Asked for before there was a sleep to interrupt. A file on purpose: anything
+  # else could not be taken away again, and would keep this from ever sleeping.
+  if [[ -f "${REDEPLOY_REQUEST}" && -w "$(dirname "${REDEPLOY_REQUEST}")" ]]; then
+    kill "${sleep_pid}"
+  fi
+
+  # Being woken is no news: bash would print "Terminated".
+  wait -f "${sleep_pid}" 2>/dev/null
 }
 
 counter=0
@@ -458,12 +528,10 @@ perform_update() {
 
   # Without a commit on record the current one counts as new, now and for every
   # retry, until it got through.
-  local up_args=()
-  if [[ -e "${REDEPLOY_REQUEST}" ]]; then
+  if [[ -f "${REDEPLOY_REQUEST}" ]]; then
     step "Redeploy requested: applying the current commit from scratch"
+    set_state 'del(.iac_commit) | .iac_force_recreate = true'
     rm -f "${REDEPLOY_REQUEST}"
-    set_state 'del(.iac_commit)'
-    up_args=(--force-recreate)
   fi
 
   clone_or_pull_repo
@@ -520,12 +588,13 @@ perform_update() {
     # system json changed
     if [[ "${system_json_changed}" == "0" ]]; then
       run_docker_compose_build || failed="docker build failed"
-      # force-recreate, if CA certificates or similar changed
-      run_docker_compose --force-recreate || failed="docker compose failed"
+      # CA certificates or similar changed
+      set_state '.iac_force_recreate = true'
+      run_docker_compose || failed="docker compose failed"
     # system json not changed
     elif [[ "${system_json_changed}" == "3" ]]; then
       run_docker_compose_build || failed="docker build failed"
-      run_docker_compose "${up_args[@]}" || failed="docker compose failed"
+      run_docker_compose || failed="docker compose failed"
       # TODO: detect if bind mounts changed: restart containers
     else
       failed="applying system.json failed"
@@ -578,7 +647,9 @@ perform_update_os_if_not_tagged() {
     counter="$((counter + 1))"
     # every 2h:
     if [[ "${counter}" -ge 8 ]]; then
-      cuos_api "update:json"
+      local answer
+      answer="$(cuos_api "update:json" | jq -r '.message // empty' 2>/dev/null)"
+      step "Asked for a new OS image: ${answer:-no answer}"
       counter=0
     fi
   fi
@@ -687,6 +758,11 @@ check_update() {
   POLL_INTERVAL=$(jq -r 'if .iac_manual_updates == true then "infinity"
     else (.iac_poll_interval // 21600 | tostring) end' "$CONFIG_PATH")
 
+  if [[ ! "${POLL_INTERVAL}" =~ ^([1-9][0-9]*|infinity)$ ]]; then
+    report "Warning: iac_poll_interval is no number of seconds: ${POLL_INTERVAL}. Using 21600."
+    POLL_INTERVAL=21600
+  fi
+
   # randomize the poll interval, to reduce concurrent traffic on update servers:
   if [[ "${POLL_INTERVAL}" != "infinity" && "${POLL_INTERVAL}" -gt 1200 ]]; then
     local poll_rand
@@ -701,14 +777,11 @@ check_update() {
 
   startup_done
 
-  # Asked for while this cycle ran, when there was no sleep to interrupt.
-  if [[ -e "${REDEPLOY_REQUEST}" ]]; then
-    return
-  fi
-
   if [[ "${POLL_INTERVAL}" == "infinity" ]]; then
     step "${next} when an update is triggered (iac_manual_updates)"
-  elif [[ "${POLL_INTERVAL}" =~ ^[0-9]+$ ]]; then
+    set_state 'del(.iac_next_check)'
+  else
+    set_state --argjson wait "${POLL_INTERVAL}" '.iac_next_check = (now + $wait | todate)'
     step "${next} in $(duration "${POLL_INTERVAL}")"
   fi
 
@@ -754,7 +827,7 @@ start_socket() {
 
   IAC_SOCAT_PID="$!"
   # Ensure socat is stopped when the container exits.
-  trap 'step "Stopping"; kill "${IAC_SOCAT_PID}" 2>/dev/null || true; exit 0' EXIT INT TERM
+  trap 'trap - EXIT; step "Stopping"; kill "${IAC_SOCAT_PID}" 2>/dev/null || true; exit 0' EXIT INT TERM
 }
 
 startup_state=0

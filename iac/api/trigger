@@ -62,8 +62,10 @@ elif [[ "${COMMAND}" = "update" ]]; then
 ## redeploy           - Apply the current commit from scratch: its system.json,
 ##                      its images, and every container recreated
 elif [[ "${COMMAND}" = "redeploy" ]]; then
-	touch "${T_REDEPLOY_REQUEST:-"/volume/redeploy"}"
-	killall sleep
+	touch "${T_REDEPLOY_REQUEST:-"/volume/redeploy"}" || exit 1
+	# Nothing to wake while a cycle runs; the request is read after it.
+	killall sleep 2>/dev/null
+	echo "Redeploy requested"
 
 ## ps                 - Show docker ps as JSON
 elif [[ "${COMMAND}" = "ps" ]]; then

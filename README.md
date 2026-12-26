@@ -142,6 +142,9 @@ To apply the current commit again from scratch, although it did not change, run
 `docker exec cuos-app /api/trigger redeploy`. It builds and pulls the images
 again and recreates every container, so the services are interrupted.
 
+A device that cannot reach the repository keeps its checkout and what runs from
+it.
+
 ### Following what the manager does
 
 `docker logs cuos-app` shows one line per step, marked `==>`, and the errors.
