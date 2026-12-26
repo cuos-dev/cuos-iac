@@ -177,14 +177,14 @@ All of these live in `system.json`.
 | Key | Default | Meaning |
 |---|---|---|
 | `iac_repo_url` | — | The repository to poll. Required. |
-| `iac_repo_branch` | the repository's default | Branch to follow. |
+| `iac_repo_branch` | the repository's default | Branch to follow, or a tag to stay on. |
 | `iac_repo_subdir` | repository root | Subdirectory holding the compose file, for one repository serving several systems. |
 | `iac_poll_interval` | `21600` (6 h) | Seconds between pulls. |
 | `iac_manual_updates` | `false` | `true` never polls; the device updates only when triggered. |
 | `iac_repo_signing_keys` | — | Allowed commit signers, see below. |
 
-The manager writes `iac_state`, `iac_commit`, `iac_error` and `iac_error_date`
-back into the configuration. Read them; do not set them.
+The manager keeps its state - `iac_state`, `iac_commit` and more - in
+`/volume/state.json`, not in the configuration.
 
 > **Everything in `system.json` ends up in the built artefact and in your IaC
 > repository.** A token inside `iac_repo_url` is therefore in both. Use a deploy
@@ -224,8 +224,8 @@ version.
 ```
 
 These are **SSH** signatures: the keys become a git `allowedSignersFile` and the
-manager runs `git verify-commit HEAD` (`iac/entrypoint.sh:144`). A commit that
-does not verify is not applied, and `iac_state` becomes `verification failed`.
+manager runs `git verify-commit` (`verify_commit` in `iac/entrypoint.sh`) before
+it checks a commit out. One that does not verify is not applied, and `iac_state` becomes `verification failed`.
 A commit signed by a key that is not listed is rejected with
 `No principal matched`.
 

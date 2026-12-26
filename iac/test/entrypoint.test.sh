@@ -216,6 +216,128 @@ expect "a rewritten history is cloned anew" "$(git -C "${WORK_DIR}/src" rev-pars
 expect "all of that without a secret" "0 0 0 0" \
   echo "$(canaries redeploy_fails) $(canaries offline) $(canaries broken) $(canaries rewritten)"
 
+in_src() { git -C "${WORK_DIR}/src" "$@"; }
+in_repo() { git -C "${T_REPO_DIR}" "$@"; }
+# $1 changes to the configuration of the device, as jq.
+configure() { jq "$1" "${WORK_DIR}/system.before.json" >"${T_CONFIG_PATH}"; }
+
+expect "a rewritten history does not touch the containers" "1" recreated
+
+GOOD="$(in_src rev-parse HEAD)"
+in_src commit -q --allow-empty -m "withdrawn"
+cycle withdrawn
+in_src reset -q --hard "${GOOD}"
+cycle taken_back
+expect "a commit taken back is followed" "${GOOD}" in_repo rev-parse HEAD
+
+echo "local" >>"${T_REPO_DIR}/docker-compose.yml"
+in_src commit -q --allow-empty -m "elsewhere"
+cycle local_change
+expect "a local change that is not in the way stays" "1" \
+  grep -c local "${T_REPO_DIR}/docker-compose.yml"
+echo "# new" >>"${WORK_DIR}/src/docker-compose.yml"
+in_src commit -qam "in the same file"
+cycle local_conflict
+expect "one that is in the way goes" "0" grep -c local "${T_REPO_DIR}/docker-compose.yml"
+
+# git cannot update the branch, but the repository is there.
+in_src commit -q --allow-empty -m "locked"
+touch "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
+cycle locked
+expect "a checkout that cannot fetch is cloned anew" "yes" has locked "==> Cloning"
+expect "and is up to date" "$(in_src rev-parse HEAD)" in_repo rev-parse HEAD
+
+# A service that never starts. The others must not pay for it.
+rm -f "${UP_LOG}"
+touch "${T_REDEPLOY_REQUEST}"
+for i in 1 2 3 4; do MOCK_UP_RC=1 cycle "never_${i}"; done
+expect "a service that never starts: no recreating without end" "2 of 4" \
+  echo "$(recreated) of $(grep -c "" "${UP_LOG}")"
+cycle never_over
+
+in_src tag v1
+configure '.iac_repo_branch = "v1"'
+cycle tag
+rm -f "${UP_LOG}"
+cycle tag_again
+expect "a tag as branch: nothing new, nothing cloned" "yes no" \
+  echo "$(has tag_again "==> No new commit") $(has tag_again "==> Cloning")"
+expect "a tag as branch: containers are left alone" "0" recreated
+in_src commit -q --allow-empty -m "after the tag"
+in_src tag -f v1 >/dev/null
+cycle tag_moved
+expect "a tag that moved is followed" "$(in_src rev-parse HEAD)" in_repo rev-parse HEAD
+
+configure '.iac_repo_branch = "main"'
+cycle back_to_branch
+in_src branch -m main other
+cycle branch_gone
+expect "a configured branch that is gone: an error" "yes" \
+  has branch_gone "Error: The repository has no branch or tag 'main'."
+configure 'del(.iac_repo_branch)'
+in_src commit -q --allow-empty -m "on the new default branch"
+cycle new_default
+expect "none configured: the new default branch is followed" "$(in_src rev-parse HEAD)" \
+  in_repo rev-parse HEAD
+in_src branch -m other main
+configure .
+cycle main_again
+
+# Power loss between the two moves of a new clone.
+mv "${T_REPO_DIR}" "${T_REPO_DIR}.old"
+mv "${WORK_DIR}/src" "${WORK_DIR}/src.away"
+cycle interrupted
+expect "a swap that was interrupted: the old checkout is back" "yes" \
+  bash -c '[[ -d "$1/.git" ]] && echo yes' _ "${T_REPO_DIR}"
+mv "${WORK_DIR}/src.away" "${WORK_DIR}/src"
+
+# A submodule out of reach, with a first install.
+in_src update-index --add --cacheinfo "160000,$(in_src rev-parse HEAD),sub"
+printf '[submodule "sub"]\n\tpath = sub\n\turl = file:///no/such/sub\n' >"${WORK_DIR}/src/.gitmodules"
+in_src add .gitmodules
+in_src commit -qm "with a submodule"
+rm -rf "${T_REPO_DIR}"
+cycle submodule
+expect "a submodule out of reach: said, and the rest comes up" "yes yes" \
+  echo "$(has submodule "Warning: Not every submodule") $(has submodule "==> Up to date")"
+in_src rm -q --cached sub .gitmodules
+rm -f "${WORK_DIR}/src/.gitmodules"
+in_src commit -qm "without it"
+cycle no_submodule
+
+# Signed commits. What is refused never reaches the checkout.
+ssh-keygen -q -t ed25519 -N "" -f "${WORK_DIR}/key"
+signed() { in_src -c gpg.format=ssh -c user.signingkey="${WORK_DIR}/key" commit -q -S --allow-empty -m "$1"; }
+SIGNED=".iac_repo_signing_keys = [\"$(cut -d' ' -f1,2 "${WORK_DIR}/key.pub")\"]"
+signed "signed"
+configure "${SIGNED}"
+cycle signed
+SIGNED_COMMIT="$(in_src rev-parse HEAD)"
+expect "signed: applied" "yes ${SIGNED_COMMIT}" echo "$(has signed "==> New commit") $(in_repo rev-parse HEAD)"
+in_src commit -q --allow-empty -m "unsigned"
+configure "${SIGNED}"
+cycle unsigned
+expect "unsigned: refused" "yes" has unsigned "Error: The update failed: verification failed"
+expect "unsigned: not checked out" "${SIGNED_COMMIT}" in_repo rev-parse HEAD
+in_src commit -q --amend --allow-empty -m "unsigned, for a new clone"
+touch "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
+cycle unsigned_clone
+expect "unsigned, in a new clone: the checkout stays, decrypted files included" \
+  "${SIGNED_COMMIT} DB=CANARY_FILE" echo "$(in_repo rev-parse HEAD) $(cat "${T_REPO_DIR}/.env")"
+rm -f "${T_REPO_DIR}/.git/refs/remotes/origin/main.lock"
+
+start_only() {
+  rm -f "${UP_LOG}"
+  bash -c 'source "$1"; init_state; ensure_start' _ "${TEST_DIR}/../entrypoint.sh" >/dev/null 2>&1
+  echo "$? $(grep -c "" "${UP_LOG}" 2>/dev/null)"
+}
+expect "start of a manual device: a signed checkout" "0 1" start_only
+git -C "${T_REPO_DIR}" commit -q --allow-empty -m "left there by an older version"
+expect "start of a manual device: a refused one is not started" "1 " start_only
+in_src reset -q --hard "${SIGNED_COMMIT}"
+configure .
+cycle unsigned_over
+
 : >"${T_STATE_FILE}"
 cycle empty_state
 expect "an empty state file is repaired" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
@@ -241,6 +363,9 @@ redacted() {
   T_CONFIG_PATH="${WORK_DIR}/url.json" bash -c 'source "$1"; redact_urls <<<"$2"' _ \
     "${TEST_DIR}/../entrypoint.sh" "$2"
 }
+expect "display_url: a ? that may be in the password" "https://<hidden>" shown "https://u:p?ss@h/r.git"
+expect "redact_urls: and in what git says" "clone of 'https://<hidden> failed" \
+  redacted "" "clone of 'https://u:p?s@h/r' failed"
 expect "redact_urls: a password with a space" "fatal: 'https://h/r' is bad" \
   redacted "https://u:p s@h/r" "fatal: 'https://u:p s@h/r' is bad"
 expect "redact_urls: another URL, @ and / in the password" "clone of 'https://h/r' failed" \

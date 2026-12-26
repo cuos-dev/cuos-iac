@@ -48,6 +48,10 @@ display_url() {
   if [[ "${url}" == *"://"* ]]; then
     scheme="${url%%://*}://"
     url="${url#*://}"
+    if [[ "${url}" == *"?"*"@"* ]]; then
+      # The "?" can be in the password or the "@" in the query.
+      url="<hidden>"
+    fi
     url="${url%%\?*}"
     url="${url##*@}"
   fi
@@ -65,7 +69,8 @@ redact_urls() {
       line="${line//"${url}"/"$(display_url "${url}")"}"
     fi
     printf '%s\n' "${line}"
-  done | sed -E -e 's#(://)[^[:space:]]*@#\1#g' -e 's#(://[^[:space:]?]*)\?[^[:space:]'"'"']*#\1#g'
+  done | sed -E -e 's#(://)[^[:space:]]*[?][^[:space:]]*@[^[:space:]]*#\1<hidden>#g' \
+    -e 's#(://)[^[:space:]]*@#\1#g' -e 's#(://[^[:space:]?]*)\?[^[:space:]'"'"']*#\1#g'
 }
 
 # git, its messages without credentials. Only for calls whose output nobody
@@ -111,7 +116,7 @@ set_state() {
       "$@" \
       "${STATE_FILE}")" || exit "$?"
     # Whole or not at all: a full disk or a power loss would leave an empty file.
-    if ! echo "${new_state}" >"${STATE_FILE}.new" || ! sync "${STATE_FILE}.new"; then
+    if ! echo "${new_state}" >"${STATE_FILE}.new"; then
       rm -f "${STATE_FILE}.new"
       report "Error: Could not write ${STATE_FILE}"
       exit 1
@@ -119,11 +124,19 @@ set_state() {
     mv -f "${STATE_FILE}.new" "${STATE_FILE}"
   )
 }
+# The next two "up" recreate every container. Two, not one: the first may fail
+# halfway. Not until one succeeds: a service that never starts would have all the
+# others restarted with every cycle.
+request_recreate() {
+  set_state '.iac_force_recreate = 2'
+}
+
 init_state() {
   # Not "jq .": that is content with an empty file, which stays empty then.
   if ! jq -e 'type == "object"' "${STATE_FILE}" >/dev/null 2>&1; then
     echo "{}" >"${STATE_FILE}"
   fi
+  restore_checkout
   set_state '.last_iac_start = (now | todate)'
   if [[ "$(get_state '.iac_state')" != "updating" ]]; then
     set_state '.iac_state = "starting"'
@@ -137,81 +150,137 @@ do_update_ca_certificates() {
   fi
 }
 
-clone_or_pull_repo() {
-  # Beside the checkout, which goes only when there is a new one: services have
-  # files of it mounted, and a device that is offline has nothing else.
-  git_clone() {
-    local new_dir="${REPO_DIR}.new"
-    rm -rf "$new_dir"
+# Submodules at the commits the checkout $1 names. One that cannot be reached
+# does not hold up the rest; what needs its files fails by itself.
+update_submodules() {
+  git_logged -C "$1" submodule --quiet sync --recursive || true
+  git_logged -C "$1" submodule --quiet update --init --recursive || true
+  git_logged -C "$1" submodule --quiet foreach --recursive 'git fetch --quiet --all' || true
+  git_logged -C "$1" submodule --quiet update --init --recursive \
+    || report "Warning: Not every submodule could be fetched."
+}
 
-    local repo_url="$1"
-    local repo_branch="${2:-""}"
-    step "Cloning $(display_url "$repo_url")${repo_branch:+, branch ${repo_branch}}"
-    if [ -n "$repo_branch" ]; then
-      git_logged clone --quiet --recurse-submodules --branch "$repo_branch" "$repo_url" "$new_dir" || return 1
-    else
-      git_logged clone --quiet --recurse-submodules "$repo_url" "$new_dir" || return 1
-    fi
-    if [[ -d "$REPO_DIR" ]]; then
-      # What is mounted from the old checkout is not in the new one.
-      set_state '.iac_force_recreate = true'
-      rm -rf "$REPO_DIR"
-    fi
-    mv "$new_dir" "$REPO_DIR" || return 1
-    cloned=1
-    return 0
-  }
-  local cloned=""
-  local repo_url
+# $1 the URL, $2 the branch or tag, if one is configured. A new checkout in place
+# of the one there is, which stays until the new one is complete and verified:
+# services have files of it mounted. Returns 2 for a commit that is refused.
+git_clone() {
+  local repo_url="$1" repo_branch="$2"
+  local new_dir="${REPO_DIR}.new" old_dir="${REPO_DIR}.old"
+  local branch_args=()
+  [[ -z "${repo_branch}" ]] || branch_args=(--branch "${repo_branch}")
+
+  step "Cloning $(display_url "$repo_url")${repo_branch:+, branch ${repo_branch}}"
+  rm -rf "${new_dir}" "${old_dir}"
+  if ! git_logged clone --quiet "${branch_args[@]}" "$repo_url" "${new_dir}"; then
+    rm -rf "${new_dir}"
+    return 1
+  fi
+  if ! verify_commit "${new_dir}" HEAD; then
+    rm -rf "${new_dir}"
+    return 2
+  fi
+  update_submodules "${new_dir}"
+
+  if [[ -d "${REPO_DIR}" ]]; then
+    mv "${REPO_DIR}" "${old_dir}" || return 1
+    # What is mounted from the old checkout is not in the new one.
+    request_recreate
+  fi
+  if ! mv "${new_dir}" "${REPO_DIR}"; then
+    restore_checkout
+    return 1
+  fi
+  # Whatever its commit is: the decrypted files are not there yet.
+  set_state 'del(.iac_commit)'
+  # A service may still be writing into it; the next clone tries again.
+  rm -rf "${old_dir}" 2>/dev/null || true
+  return 0
+}
+
+# Interrupted between the two moves of git_clone, there is only the old one.
+restore_checkout() {
+  if [[ ! -e "${REPO_DIR}" && -d "${REPO_DIR}.old" ]]; then
+    mv "${REPO_DIR}.old" "${REPO_DIR}"
+  fi
+}
+
+# $1 the URL, $2 the branch or tag. Moves the checkout to what the repository has
+# now, also if its history was rewritten. Returns 0 if it is there, 1 if the
+# repository gave no answer, 2 if the commit is refused - the checkout stays then
+# -, 3 if only a new clone helps.
+update_checkout() {
+  local repo_url="$1" repo_branch="$2"
+  local ref commit checkout_args
+
+  if ! git_logged -C "$REPO_DIR" fetch --quiet --prune --tags --force; then
+    # Out of reach is no reason for a new clone; a checkout that cannot fetch
+    # from a repository within reach is.
+    git ls-remote --quiet "$repo_url" >/dev/null 2>&1 || return 1
+    return 3
+  fi
+
+  local branch="${repo_branch}"
+  if [[ -z "${branch}" ]]; then
+    # The default branch it was cloned with. Gone means there is another one.
+    branch="$(git -C "$REPO_DIR" symbolic-ref --quiet --short HEAD)" || return 3
+  fi
+  ref="refs/remotes/origin/${branch}"
+  checkout_args=(-B "${branch}" "${ref}")
+  if ! git -C "$REPO_DIR" rev-parse --quiet --verify "${ref}^{commit}" >/dev/null; then
+    [[ -n "${repo_branch}" ]] || return 3
+    ref="refs/tags/${branch}"
+    checkout_args=(--detach "${ref}")
+  fi
+  if ! commit="$(git -C "$REPO_DIR" rev-parse --quiet --verify "${ref}^{commit}")"; then
+    report "Error: The repository has no branch or tag '${branch}'."
+    return 1
+  fi
+
+  verify_commit "$REPO_DIR" "${commit}" || return 2
+
+  if [[ "$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)" != "${commit}" ]]; then
+    # Changes a service made to files of the repository are kept where they are
+    # not in the way.
+    git -C "$REPO_DIR" checkout --quiet "${checkout_args[@]}" 2>/dev/null \
+      || git_logged -C "$REPO_DIR" checkout --quiet --force "${checkout_args[@]}" \
+      || return 3
+  fi
+  update_submodules "$REPO_DIR"
+}
+
+# Returns 0 for a commit that is not applied yet, 3 for the one that is, 1 if the
+# repository could not be read and 2 if its commit is refused.
+clone_or_pull_repo() {
+  local repo_url repo_branch rc=3
   repo_url="$(jq -r '.iac_repo_url // empty' "$CONFIG_PATH")"
-  local repo_branch
   repo_branch="$(jq -r '.iac_repo_branch // empty' "$CONFIG_PATH")"
   if [ -z "$repo_url" ]; then
     report "Error: No repo URL provided."
     return 1
   fi
-  if [ -d "$REPO_DIR/.git" ]; then
-    # check if repo url changed
-    local current_url
-    current_url=$(git -C "$REPO_DIR" config --get remote.origin.url)
-    if [ "$current_url" != "$repo_url" ]; then
-      report "Repo URL changed, re-cloning..."
-      git_clone "$repo_url" "$repo_branch" || return 1
-    fi
-    # check if repo is up to date
-    local last_commit
-    last_commit="$(get_state '.iac_commit')"
-    last_commit="${last_commit:-"$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"}"
 
-    if [[ -z "${cloned}" ]]; then
-      if ! git_logged -C "$REPO_DIR" fetch --quiet; then
-        # Out of reach is no reason for a new clone; a checkout that cannot fetch
-        # from a repository within reach is.
-        git ls-remote --quiet "$repo_url" >/dev/null 2>&1 || return 1
-        git_clone "$repo_url" "$repo_branch" || return 1
-      elif { [[ -n "$repo_branch" ]] && ! git_logged -C "$REPO_DIR" checkout --quiet "$repo_branch"; } \
-          || ! git_logged -C "$REPO_DIR" merge --quiet --ff-only '@{upstream}'; then
-        git_clone "$repo_url" "$repo_branch" || return 1
-      fi
+  if [ -d "$REPO_DIR/.git" ]; then
+    if [ "$(git -C "$REPO_DIR" config --get remote.origin.url)" == "$repo_url" ]; then
+      update_checkout "$repo_url" "$repo_branch"
+      rc="$?"
+    else
+      step "The repository is another one now"
     fi
-    git_logged -C "$REPO_DIR" submodule --quiet sync --recursive || true
-    git_logged -C "$REPO_DIR" submodule --quiet update --init --recursive || true
-    git_logged -C "$REPO_DIR" submodule --quiet foreach --recursive 'git fetch --quiet --all' || true
-    git_logged -C "$REPO_DIR" submodule --quiet update --init --recursive || true
-    local commit
-    commit=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo "")
-    # A new clone has none of the decrypted files, whatever its commit.
-    if [[ "$commit" == "$last_commit" && -z "${cloned}" ]]; then
-      step "No new commit, still at ${commit:0:12}"
-      # no updates
-      return 3
-    fi
-    step "New commit ${commit:0:12}: $(git -C "$REPO_DIR" log -1 --format=%s 2>/dev/null)"
-    return 0
-  else
-    git_clone "$repo_url" "$repo_branch" || return 1
-    return 0
   fi
+  if [[ "${rc}" == "3" ]]; then
+    git_clone "$repo_url" "$repo_branch"
+    rc="$?"
+  fi
+  [[ "${rc}" == "0" ]] || return "${rc}"
+
+  local commit
+  commit="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)" || return 1
+  if [[ "$commit" == "$(get_state '.iac_commit')" ]]; then
+    step "No new commit, still at ${commit:0:12}"
+    return 3
+  fi
+  step "New commit ${commit:0:12}: $(git -C "$REPO_DIR" log -1 --format=%s 2>/dev/null)"
+  return 0
 }
 
 decrypt_files() {
@@ -262,6 +331,7 @@ decrypt_files() {
   } >"${exclude_file}"
 }
 
+# $1 the checkout, $2 the commit.
 verify_commit() {
   local signing_keys
   signing_keys="$(jq -r '(.iac_repo_signing_keys // []) | to_entries[] | "\(.key) \(.value)"' "$CONFIG_PATH")"
@@ -271,9 +341,9 @@ verify_commit() {
   fi
 
   echo "${signing_keys}" >"${SIGNING_KEYS_FILE}"
-  git -C "$REPO_DIR" config gpg.ssh.allowedSignersFile "${SIGNING_KEYS_FILE}"
+  git -C "$1" config gpg.ssh.allowedSignersFile "${SIGNING_KEYS_FILE}"
 
-  git -C "$REPO_DIR" verify-commit HEAD
+  git -C "$1" verify-commit "$2"
   return "$?"
 }
 
@@ -428,6 +498,17 @@ run_docker_compose_build() {
   }
 }
 
+prune_images() {
+  docker image prune -a -f --filter "label!=dev.cuos.system" --filter "until=96h" >/dev/null || true
+}
+
+# The images just pulled are not in use, and one built long ago counts as old. So
+# not after a first failure; but one that lasts must not fill the disk, and may
+# come from a full one.
+prune_after_failures() {
+  [[ "$(get_state '.iac_failures // 0')" -lt 3 ]] || prune_images
+}
+
 run_docker_compose() {
   local compose_file="${REPO_DIR}${REPO_DIR_SUBDIR}/docker-compose.yml"
   if [ ! -f "$compose_file" ]; then
@@ -446,6 +527,7 @@ run_docker_compose() {
 
   "$DOCKERCOMPOSE" -f "$compose_file" pull -q || {
     report "Error: Failed to pull images with docker-compose."
+    prune_after_failures
     return 1
   }
   docker_compose_check_digests "$compose_file" || {
@@ -453,10 +535,10 @@ run_docker_compose() {
     return 1
   }
 
-  # On record until it worked: a retry has to recreate them as well.
   local up_args=()
-  if [[ "$(get_state '.iac_force_recreate')" == "true" ]]; then
+  if [[ "$(get_state '.iac_force_recreate // 0')" -gt 0 ]]; then
     up_args=(--force-recreate)
+    set_state '.iac_force_recreate -= 1'
   fi
 
   local up_failed=""
@@ -473,16 +555,13 @@ run_docker_compose() {
 
   if [[ -n "${up_failed}" ]]; then
     report "Error: docker compose could not start every service."
-    # The images just pulled are not in use, and one built long ago counts as
-    # old. But a service that never starts must not fill the disk either.
-    [[ "$(get_state '.iac_failures // 0')" -ge 4 ]] || return 1
+    prune_after_failures
+    return 1
   else
     set_state 'del(.iac_force_recreate)'
   fi
 
-  docker image prune -a -f --filter "label!=dev.cuos.system" --filter "until=96h" >/dev/null || true
-
-  [[ -z "${up_failed}" ]]
+  prune_images
 }
 
 docker_compose_check_digests() {
@@ -530,7 +609,8 @@ perform_update() {
   # retry, until it got through.
   if [[ -f "${REDEPLOY_REQUEST}" ]]; then
     step "Redeploy requested: applying the current commit from scratch"
-    set_state 'del(.iac_commit) | .iac_force_recreate = true'
+    set_state 'del(.iac_commit)'
+    request_recreate
     rm -f "${REDEPLOY_REQUEST}"
   fi
 
@@ -540,8 +620,7 @@ perform_update() {
     report "Error: Could not clone/pull repo." >&2
     set_state '.iac_state = "pull repo failed"'
     return 1
-  fi
-  if ! verify_commit; then
+  elif [[ "${state}" == "2" ]]; then
     report "Error: Could not verify last commit. Skip applying changes." >&2
     set_state '.iac_state = "verification failed"'
     return 1
@@ -589,7 +668,7 @@ perform_update() {
     if [[ "${system_json_changed}" == "0" ]]; then
       run_docker_compose_build || failed="docker build failed"
       # CA certificates or similar changed
-      set_state '.iac_force_recreate = true'
+      request_recreate
       run_docker_compose || failed="docker compose failed"
     # system json not changed
     elif [[ "${system_json_changed}" == "3" ]]; then
@@ -629,6 +708,13 @@ ensure_start() {
   REPO_DIR_SUBDIR=""
   if [ -n "$subdir" ]; then
     REPO_DIR_SUBDIR="/$subdir"
+  fi
+
+  # An older version left a refused commit in the checkout.
+  if ! verify_commit "$REPO_DIR" HEAD; then
+    report "Error: Could not verify the commit of the checkout. Not starting it."
+    set_state '.iac_state = "verification failed"'
+    return 1
   fi
 
   if ! run_docker_compose; then
@@ -794,6 +880,7 @@ check_update() {
 sleep_randomly() {
   local seconds="$(( RANDOM % 180 ))"
   step "First check in ${seconds}s"
+  set_state --argjson wait "${seconds}" '.iac_next_check = (now + $wait | todate)'
   isleep "${seconds}"
 }
 
