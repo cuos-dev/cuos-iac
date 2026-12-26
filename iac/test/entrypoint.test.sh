@@ -22,8 +22,10 @@ stub docker 'exit 0'
 # yq -c '.services[]' - lists the services, yq -r '.image' reads one.
 stub yq 'if [[ "$1" == "-r" ]]; then jq "$@"; else cat; fi'
 stub update-ca-certificates 'echo noise'
-stub compose '[[ "$3" != "up" ]] || exit "${MOCK_UP_RC:-0}"
+stub compose '[[ "$3" != "up" ]] || echo "$*" >>"${UP_LOG}"
+[[ "$3" != "up" ]] || exit "${MOCK_UP_RC:-0}"
 [[ "$3" != "config" ]] || echo "{\"image\": \"app:1\", \"environment\": {\"DB\": \"CANARY_ENV\"}}"'
+export UP_LOG="${WORK_DIR}/up.log"
 export PATH="${WORK_DIR}/bin:${PATH}"
 
 export HOME="${WORK_DIR}" GIT_CONFIG_NOSYSTEM=1
@@ -49,6 +51,7 @@ export T_DOCKERCOMPOSE="${WORK_DIR}/bin/compose"
 export T_TRACE_REQUEST="${WORK_DIR}/debug-trace"
 export T_TRACE_FILE="${WORK_DIR}/trace"
 export SYSTEM_TYPE="local"
+export T_REDEPLOY_REQUEST="${WORK_DIR}/redeploy-request"
 
 jq -n '{iac_repo_url: "https://user:CANARY_TOKEN@git.example.invalid/iac.git",
   iac_repo_branch: "main", system_file_password: "CANARY_PASSPHRASE",
@@ -130,6 +133,48 @@ MOCK_UP_RC=1 cycle up_later
 expect "up fails without a new commit: the state says so" "docker compose failed" \
   state_of up_later
 unset AT_END
+expect "up fails: tried again soon" "yes" \
+  bash -c 'grep -qE "Next try in 5m" "$1" && echo yes' _ "${WORK_DIR}/up_later"
+
+# The same commit from scratch, on request.
+cp "${WORK_DIR}/system.before.json" "${T_CONFIG_PATH}"
+rm -f "${UP_LOG}"
+MOCK_UP_RC=0 cycle before_redeploy
+expect "no redeploy: the commit is not applied again" "no" has before_redeploy "Applying the new system.json"
+expect "a success ends the retries" "yes" has before_redeploy "==> Next check in"
+expect "no redeploy: containers are left alone" "0" grep -c -- "--force-recreate" "${UP_LOG}"
+touch "${T_REDEPLOY_REQUEST}"
+cycle redeploy
+expect "redeploy: system.json is applied again" "yes" has redeploy "==> Applying the new system.json"
+expect "redeploy: the containers are recreated" "1" grep -c -- "--force-recreate" "${UP_LOG}"
+expect "redeploy: once" "no" bash -c '[[ -e "$1" ]] && echo yes || echo no' _ "${T_REDEPLOY_REQUEST}"
+expect "redeploy: the commit is on record again" "$(git -C "${WORK_DIR}/src" rev-parse HEAD)" \
+  jq -r .iac_commit "${T_STATE_FILE}"
+
+# $1 failures, $2 poll interval; without the jitter.
+wait_for() {
+  bash -c 'source "$1"; w="$(next_wait "$2" "$3")"; [[ "$w" =~ ^[0-9]+$ && "$w" != "$3" ]] && w=$(( w / 60 ))m; echo "$w"' _ \
+    "${TEST_DIR}/../entrypoint.sh" "$1" "$2"
+}
+expect "wait: no failure" "21600" wait_for 0 21600
+expect "wait: first failure" "5m" wait_for 1 21600
+expect "wait: second" "15m" wait_for 2 21600
+expect "wait: third" "45m" wait_for 3 21600
+expect "wait: then the poll interval" "21600" wait_for 4 21600
+expect "wait: a poll interval of a minute stays one" "60 60 60 60" \
+  echo "$(wait_for 0 60) $(wait_for 1 60) $(wait_for 3 60) $(wait_for 4 60)"
+expect "wait: a manual device is not retried" "infinity" wait_for 1 infinity
+
+results() {
+  bash -c 'source "$1"; STATE_FILE="$2/results.json"; echo "{}" >"${STATE_FILE}"
+    git() { echo "${HEAD_NOW}"; }
+    n() { get_state ".iac_failures // 0"; }
+    HEAD_NOW=a; record_result 1; record_result 1; printf "%s " "$(n)"
+    HEAD_NOW=b; record_result 1; printf "%s " "$(n)"
+    record_result 0; n' _ "${TEST_DIR}/../entrypoint.sh" "${WORK_DIR}"
+}
+expect "failures: counted per commit, gone with a success" "2 1 0" results
+
 
 # A repository that cannot be reached: git names the URL in its error.
 rm -rf "${T_REPO_DIR}"

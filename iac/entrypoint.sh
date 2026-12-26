@@ -7,6 +7,8 @@ set -uo pipefail
 
 CONFIG_PATH="${T_CONFIG_PATH:-"/system.json"}"
 SOCKET_PATH="/var/run/cuos.sock"
+# Written by "/api/trigger redeploy".
+REDEPLOY_REQUEST="${T_REDEPLOY_REQUEST:-"/volume/redeploy"}"
 REPO_DIR="${T_REPO_DIR:-"/volume/repo"}"
 REPO_DIR_SUBDIR=""
 STATE_FILE="${T_STATE_FILE:-"/volume/state.json"}"
@@ -454,6 +456,16 @@ counter=0
 perform_update() {
   set_state '.last_iac_update_check = (now | todate)'
 
+  # Without a commit on record the current one counts as new, now and for every
+  # retry, until it got through.
+  local up_args=()
+  if [[ -e "${REDEPLOY_REQUEST}" ]]; then
+    step "Redeploy requested: applying the current commit from scratch"
+    rm -f "${REDEPLOY_REQUEST}"
+    set_state 'del(.iac_commit)'
+    up_args=(--force-recreate)
+  fi
+
   clone_or_pull_repo
   state="$?"
   if [[ "${state}" == "1" ]]; then
@@ -513,7 +525,7 @@ perform_update() {
     # system json not changed
     elif [[ "${system_json_changed}" == "3" ]]; then
       run_docker_compose_build || failed="docker build failed"
-      run_docker_compose || failed="docker compose failed"
+      run_docker_compose "${up_args[@]}" || failed="docker compose failed"
       # TODO: detect if bind mounts changed: restart containers
     else
       failed="applying system.json failed"
@@ -617,6 +629,41 @@ duration() {
   fi
 }
 
+# Remembers how often in a row the update of this commit failed. A new commit
+# starts over: it may be the fix.
+record_result() {
+  local commit
+  if [[ "$1" == "0" ]]; then
+    set_state 'del(.iac_failures, .iac_failed_commit)'
+    return
+  fi
+  commit="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"
+  set_state --arg commit "${commit}" '
+    .iac_failures = (if .iac_failed_commit == $commit then .iac_failures // 0 else 0 end) + 1
+    | .iac_failed_commit = $commit'
+}
+
+# $1 how often in a row it failed, $2 the poll interval. Prints the seconds to
+# wait: after a failure 5, 15 and 45 minutes, then the poll interval again, so
+# that what can never work does not become a loop. Never longer than the poll
+# interval, and a manual device ("infinity") is not updated unasked.
+next_wait() {
+  local failures="$1" interval="$2" wait
+  case "${failures}" in
+    1) wait=300 ;;
+    2) wait=900 ;;
+    3) wait=2700 ;;
+    *) wait="" ;;
+  esac
+  if [[ -z "${wait}" || ! "${interval}" =~ ^[0-9]+$ ]]; then
+    echo "${interval}"
+    return
+  fi
+  # A registry that was down is not met by a whole fleet at once.
+  wait="$(( wait + RANDOM % 60 ))"
+  echo "$(( wait < interval ? wait : interval ))"
+}
+
 check_update() {
   trace_on_request
   step "$(date '+%Y-%m-%d %H:%M:%S %Z') Checking for updates"
@@ -628,8 +675,10 @@ check_update() {
   fi
   report_signing_status
   if perform_update; then
+    record_result 0
     step "Up to date"
   else
+    record_result 1
     report "Error: The update failed: $(get_state '.iac_state')"
   fi
   perform_update_os_if_not_tagged
@@ -645,12 +694,22 @@ check_update() {
     POLL_INTERVAL="$(( POLL_INTERVAL - poll_rand ))"
   fi
 
+  local failures next="Next check"
+  failures="$(get_state '.iac_failures // 0')"
+  POLL_INTERVAL="$(next_wait "${failures}" "${POLL_INTERVAL}")"
+  [[ "${failures}" == "0" ]] || next="Next try"
+
   startup_done
 
+  # Asked for while this cycle ran, when there was no sleep to interrupt.
+  if [[ -e "${REDEPLOY_REQUEST}" ]]; then
+    return
+  fi
+
   if [[ "${POLL_INTERVAL}" == "infinity" ]]; then
-    step "Next check when an update is triggered (iac_manual_updates)"
+    step "${next} when an update is triggered (iac_manual_updates)"
   elif [[ "${POLL_INTERVAL}" =~ ^[0-9]+$ ]]; then
-    step "Next check in $(duration "${POLL_INTERVAL}")"
+    step "${next} in $(duration "${POLL_INTERVAL}")"
   fi
 
   # if sleep was killed, than force direct os update

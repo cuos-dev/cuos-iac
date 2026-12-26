@@ -134,6 +134,14 @@ The interval is shortened by a random few minutes, so a fleet does not hit the
 registry in lockstep. `cuos trigger-update` on the device, the WebUI's button and
 `tool.sh update-iac-local` all wake the loop early.
 
+**A cycle that failed is tried again** after 5, 15 and 45 minutes, then at the
+normal interval — or at `iac_poll_interval`, if that is shorter. A new commit
+starts this over. With `iac_manual_updates` nothing is retried by itself.
+
+To apply the current commit again from scratch, although it did not change, run
+`docker exec cuos-app /api/trigger redeploy`. It builds and pulls the images
+again and recreates every container, so the services are interrupted.
+
 ### Following what the manager does
 
 `docker logs cuos-app` shows one line per step, marked `==>`, and the errors.
